@@ -62,6 +62,69 @@ enter_trial() {
     mount --bind "$dump" "$root/inputs/pg14.sql.gz"
     mount -o remount,bind,ro,nosuid,nodev,noexec "$root/inputs/pg14.sql.gz"
     hostname ams-trial
+    # Astra places some OS libraries directly under /lib. Keep the vendor
+    # payload visible and fill only dependencies missing from this new root.
+    python3 - "$root" "$bindir" <<'PY'
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+root, pgdir = map(Path, sys.argv[1:])
+loader = '/lib64/ld-linux-x86-64.so.2'
+env = dict(os.environ, LC_ALL='C')
+for name in ('LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT'):
+    env.pop(name, None)
+
+def list_libraries(command):
+    return subprocess.run(command, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, universal_newlines=True)
+
+commands = []
+for name in ('env', 'bash', 'python3', 'awk', 'getent', 'id', 'setpriv', 'chown',
+             'chmod', 'mktemp', 'install', 'gzip', 'timeout', 'sha256sum',
+             'realpath', 'readlink', 'stat', 'grep', 'mkdir', 'cp', 'rm', 'openssl',
+             'groupadd', 'useradd', 'usermod', 'groupmod'):
+    host = shutil.which(name, path='/usr/sbin:/usr/bin:/sbin:/bin')
+    if host:
+        guest = '/usr/sbin/' + name if name in ('groupadd', 'useradd', 'usermod', 'groupmod') else host
+        commands.append((guest, host))
+for name in ('initdb', 'pg_ctl', 'postgres', 'psql'):
+    commands.append(('/usr/lib/postgresql/14/bin/' + name, str(pgdir / 'bin' / name)))
+
+for guest, host in commands:
+    probe_cmd = ['chroot', str(root), loader, '--list', guest]
+    probe = list_libraries(probe_cmd)
+    if probe.returncode == 0:
+        continue
+    host_list = list_libraries([loader, '--list', host])
+    if host_list.returncode:
+        sys.exit('Загрузчик рабочей системы не смог проверить ' + host + ': ' + host_list.stdout.strip())
+    paths = dict(re.findall(r'^\s*([^\s/]+) => (/\S+) \(', host_list.stdout, re.M))
+    while probe.returncode:
+        missing = re.search(r': ([\w.+-]+): cannot open shared object file:', probe.stdout)
+        if not missing or missing[1] not in paths:
+            sys.exit('Проверка загрузчика в пробном каталоге (' + guest + '): ' + probe.stdout.strip())
+        soname = missing[1]
+        source = Path(paths[soname]).resolve(strict=True)
+        if not source.is_file() or not any(Path(d) in source.parents for d in ('/lib', '/usr/lib', '/lib64', '/usr/lib64')):
+            sys.exit('Нестандартный системный путь библиотеки ' + soname + ': ' + str(source))
+        # /lib belongs to the private root. /lib/x86_64-linux-gnu is a separate read-only mount.
+        target = root / 'lib' / soname
+        if target.is_symlink() or target.exists() or target.parent.resolve() != root / 'lib':
+            sys.exit('Не удалось однозначно разместить в пробном каталоге ' + soname)
+        with source.open('rb') as src, target.open('xb') as dst:
+            if src.read(4) != b'\x7fELF':
+                sys.exit('Некорректный формат библиотеки ' + soname)
+            src.seek(0)
+            shutil.copyfileobj(src, dst)
+        target.chmod(0o644)
+        print('Библиотека для пробного запуска: ' + soname, flush=True)
+        probe = list_libraries(probe_cmd)
+print('Загрузчик проверил системные утилиты и PostgreSQL 14 в пробном каталоге.', flush=True)
+PY
     # Astra's setpriv 2.33 can reject "-all" on newer kernels. Iterate the
     # actual kernel capability numbers so unknown capabilities are also dropped.
     exec chroot "$root" /usr/bin/env -i \
@@ -119,7 +182,7 @@ prepare_trial() {
     local stock=${1:-/root/BackupSrv-files.sHxdtD/core-root.7nJSOa}
     local recovery=/root/BackupSrv-recovery.aDCP7X
     local bindir=/usr/lib/postgresql/14 sharedir=/usr/share/postgresql/14
-    local self root run machine account group binary
+    local self root run machine account group binary system_tool
     stock=$(realpath -e -- "$stock")
     [[ ${stock##*/} == core-root.* && -f "$stock/usr/lib/Acronis/AMS/ManagementServer" ]] || die 'Укажите каталог core-root, созданный при проверке.'
     for binary in unshare mount chroot setpriv ip gzip sha256sum python3 getent timeout; do
@@ -152,9 +215,12 @@ prepare_trial() {
     install -m 0755 /lib64/ld-linux-x86-64.so.2 "$root/lib64/ld-linux-x86-64.so.2"
     mkdir -p "$root/etc/alternatives"
     chmod 0755 "$root/etc/alternatives"
-    ln -sfn -- "$(realpath -e "$(command -v awk)")" "$root/etc/alternatives/awk"
+    system_tool=$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v awk)
+    ln -sfn -- "$(realpath -e "$system_tool")" "$root/etc/alternatives/awk"
     for binary in groupadd useradd usermod groupmod; do
-        if command -v "$binary" >/dev/null; then install -m 0755 "$(command -v "$binary")" "$root/usr/sbin/$binary"; fi
+        if system_tool=$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v "$binary"); then
+            install -m 0755 "$system_tool" "$root/usr/sbin/$binary"
+        fi
     done
     for binary in AMS.config BackupAndRecovery.config; do
         cp --no-dereference --remove-destination --preserve=mode,ownership,timestamps "/etc/Acronis/$binary" "$root/etc/Acronis/$binary"
@@ -214,9 +280,14 @@ done
 interfaces=$(awk -F: 'NF==2{gsub(/[[:space:]]/, "", $1); print $1}' /proc/net/dev)
 [[ "$interfaces" == lo ]] || fail 'в пробной сети есть внешний интерфейс или отсутствует lo'
 dump=/inputs/pg14.sql.gz
-[[ -r "$dump" && -f "$dump" ]] || fail 'нет читаемого SQL-дампа'
-mount_opts=$(findmnt -rn -T "$dump" -o OPTIONS)
-[[ ,$mount_opts, == *,ro,* ]] || fail 'SQL-дамп должен быть подключён только для чтения'
+[[ -r "$dump" && -f "$dump" && ! -L "$dump" ]] || fail 'нет обычного читаемого файла SQL-дампа'
+awk -v path="$dump" '
+    $5 == path {
+        mounts++
+        if ($6 ~ /(^|,)ro(,|$)/) readonly++
+    }
+    END { exit !(mounts == 1 && readonly == 1) }
+' /proc/self/mountinfo || fail 'для SQL-дампа требуется отдельное монтирование только для чтения'
 [[ -d /trial && ! -L /trial && ! -e /trial/data && ! -L /trial/data ]] || fail 'нужен новый каталог /trial с отсутствующим data'
 
 pgbin=/usr/lib/postgresql/14/bin
