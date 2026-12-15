@@ -8,12 +8,13 @@ usage() {
     cat <<'HELP'
   bash snapapi-astra.sh check      Служба, соединения, DKMS и видимые диски
   bash snapapi-astra.sh register   Регистрация на 192.168.0.158 по маркеру
-  bash snapapi-astra.sh build      Локальная сборка (если модуль отсутствует) и проверка
+  bash snapapi-astra.sh build      Сборка при необходимости, загрузка SnapAPI и перезапуск MMS
+  bash snapapi-astra.sh restart    Загрузка установленного SnapAPI и перезапуск MMS
 
 Если агент ещё не установлен, запустите в каталоге установщика:
   sudo ./CyberBackup_17_64-bit.x86_64
-После сборки, когда на узле нет активных заданий:
-  sudo systemctl restart acronis_mms && systemctl is-active acronis_mms
+Запускайте build и restart, когда на узле нет активных заданий копирования или восстановления.
+После загрузки SnapAPI эти команды перезапускают MMS и показывают доступные ему диски.
 Затем запустите план в веб-консоли и проверьте новую точку восстановления.
 HELP
 }
@@ -21,7 +22,7 @@ HELP
 action=${1:-check}
 case "$action" in
     -h|--help) usage; exit 0 ;;
-    check|register|build) ;;
+    check|register|build|restart) ;;
     *) usage >&2; exit 2 ;;
 esac
 if (( EUID != 0 )); then
@@ -38,6 +39,22 @@ plugins="/lib/modules/$kernel/build/scripts/gcc-plugins"
 show_disks() {
     # Показываем таблицы DISKS и VOLUMES, пропускаем большой дамп метаданных LVM.
     "$disk_test" | sed '/^------ Dumping DISKS locations ------/,$d'
+}
+
+restart_mms() {
+    echo "Перезапускаю MMS для обновления списка дисков после загрузки SnapAPI."
+    systemctl restart acronis_mms.service
+    echo "Ожидаю 10 секунд для инициализации MMS."
+    sleep 10
+    systemctl is-active --quiet acronis_mms.service
+    systemctl show acronis_mms.service -p ActiveState -p SubState -p MainPID
+    show_disks
+    if command -v acrocmd >/dev/null; then
+        echo "Диски и тома по ответу MMS:"
+        timeout 60 acrocmd list disks --service=mms --size_measure=gb
+    else
+        echo "Утилита acrocmd отсутствует. Проверьте список целевых томов в веб-консоли."
+    fi
 }
 
 if [[ "$action" == check ]]; then
@@ -70,13 +87,21 @@ if [[ "$action" == register ]]; then
     exit 0
 fi
 
-if modinfo -k "$kernel" -n snapapi26 >/dev/null 2>&1; then
-    echo "Модуль для $kernel уже установлен. Проверяю загрузку и диски."
+if [[ "$action" == restart ]]; then
     modprobe snapapi26
-    show_disks
+    restart_mms
     exit 0
 fi
 
+if modinfo -k "$kernel" -n snapapi26 >/dev/null 2>&1; then
+    echo "Модуль для $kernel уже установлен. Проверяю загрузку и диски."
+    modprobe snapapi26
+    restart_mms
+    exit 0
+fi
+
+# Окружение временного компилятора действует только во время сборки.
+(
 # Пробуем именно те два плагина, которые использует Kbuild на ядрах с ними.
 probe_cc() {
     local cc=$1 flags=()
@@ -141,6 +166,7 @@ if ! MAKEFLAGS="CC=$CC V=1" dkms install -m snapapi26 -v "$version" -k "$kernel"
     if [[ -f "$log" ]]; then tail -n 60 "$log"; fi
     exit 1
 fi
+)
 modprobe snapapi26
 dkms status -m snapapi26 -k "$kernel"
-show_disks
+restart_mms
