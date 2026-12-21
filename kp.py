@@ -5,6 +5,9 @@
 Для отправки в чат предназначен только kp-info.txt. Установка не требуется.
 
 Команды выполняются по отдельности через python3 -I kp.py КОМАНДА
+  merge         собрать /opt/cop-psy/.env из восьми /opt/kpp_*/.env и проверить Compose
+                --support ПОЧТА и --origin URL можно задать при запуске или ответить
+                на вопросы в терминале. Существующий .env не перезаписывается.
   prepare       записать конфигурации в /opt/cop-psy без замены существующих
   init URL ПУТЬ создать .env с действующими JWT_SECRET_KEY и REFRESH_SECRET_KEY из
                 указанного локального файла. Остальные подключения заполнить вручную.
@@ -1297,7 +1300,7 @@ def info():
         keys = None if raw is None else {k:True for k in raw.splitlines() if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,80}',k)}
         lines.append('  Docker — '+summary(keys))
         if name != 'kpp_fronted':
-            path = Path('/opt',name[:-10],'.env')
+            path = legacy_file(name[4:-10])
             lines.append('  .env — '+summary(filename_keys(path)))
         if name=='kpp_diagnostics_fastapi_1':
             mounted=meta(name,'{{range .Mounts}}{{if eq .Destination "/app/files"}}{{.Type}}{{end}}{{end}}')
@@ -1422,6 +1425,241 @@ def validate_origin(parser, option, value):
     except ValueError:
         parser.error(f"Недопустимый порт в {option}.")
     return value
+
+# Однократный перенос. Читаем ровно восемь файлов настроек из известного набора.
+LEGACY_ROOT=Path('/opt')
+DB_SOURCES={'backend':'KPP','auth':'AUTH','notifications':'NTF','chats':'CHATS',
+            'calendar':'CALENDAR','conciliums':'CONCILIUMS','associations':'ASSOCIATIONS'}
+DB_KEYS=('HOST','PORT','NAME','USER','PASSWORD')
+SOURCES=tuple(DB_SOURCES)+('diagnostics',)
+SHARED={'ALGORITHM','JWT_SECRET_KEY','FRONTEND_GATEWAY','REFRESH_SECRET_KEY'}
+IMPORTS={
+    'backend': {'MINIO_ROOT_USER','MINIO_ROOT_PASSWORD'},
+    'auth': {'EDU_GATEWAY','EDU_DEV_ID','EDU_DEV_KEY'},
+    'notifications': {'REDIS_HOST','REDIS_PORT','REDIS_PASSWORD','SMTP_HOST','SMTP_PORT',
+        'SMTP_START_TLS','SMTP_VALIDATE_CERTS','SMTP_SENDER','SMTP_LOGIN','SMTP_PASSWORD','SUPPORT_RECIPIENT'},
+    'diagnostics': {'MONGO_HOST','MONGO_PORT','MONGO_USER','MONGO_PASSWORD','MONGO_INITDB_DATABASE'}
+}
+
+
+def legacy_file(name):
+    return LEGACY_ROOT/('kpp_'+name)/'.env'
+
+
+def parse_line_value(raw, where):
+    # Однострочные значения dotenv, без запуска shell.
+    raw=raw.lstrip()
+    if raw[:1] not in ("'",'"'):
+        return re.sub(r'\s+#.*$','',raw).strip()
+    quote=raw[0]
+    escapes={'\\':'\\', quote:quote}
+    if quote=='"':
+        escapes.update({"'":"'","t":"\t","r":"\r","n":"\n","b":"\b","f":"\f","v":"\v","a":"\a"})
+    i=1
+    chars=[]
+    while i<len(raw):
+        c=raw[i]
+        i+=1
+        if c==quote:
+            if raw[i:].strip() and not raw[i:].lstrip().startswith('#'):
+                fail('Лишние символы в '+where)
+            return ''.join(chars)
+        if c=='\\' and i<len(raw) and raw[i] in escapes:
+            c=escapes[raw[i]]
+            i+=1
+        chars.append(c)
+    fail('Нужна однострочная запись в '+where)
+
+
+def read_legacy(name):
+    path=legacy_file(name)
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size>1048576:
+        fail('Проверьте обычный файл '+str(path))
+    wanted=SHARED | IMPORTS.get(name,set())
+    if name in DB_SOURCES:
+        wanted=wanted | {'DATABASE_'+k for k in DB_KEYS} | {'DATABASE_DSN'}
+    raw={}
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        m=re.match(r'^\s*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=',line)
+        if not m:
+            continue
+        key=m.group(1).upper()
+        if key not in wanted:
+            continue
+        where=str(path)+' / '+key
+        if key in raw:
+            fail('Повторная настройка '+where)
+        raw[key]=parse_line_value(line[m.end():],where)
+    # Допускаются ссылки на другие импортируемые параметры только из этого же файла.
+    resolved={}
+    def resolve(key, chain):
+        if key in resolved:
+            return resolved[key]
+        if key in chain or len(chain)>10:
+            fail('Неоднозначная ссылка в '+str(path)+' / '+key)
+        def local(match):
+            other=match.group(1)
+            if other not in raw:
+                fail('Не разрешена ссылка в '+str(path)+' / '+key)
+            return resolve(other,chain+(key,))
+        if len(raw[key])>16384 or raw[key].count(chr(36)+'{')>20:
+            fail('Слишком длинная строка в '+str(path)+' / '+key)
+        value=re.sub(r'\$\{([A-Z_][A-Z_0-9]*)\}',local,raw[key])
+        if len(value)>16384 or any(x in value for x in ('\x00','\r','\n',chr(36)+'{','$(')):
+            fail('Сложная подстановка или многострочное значение в '+str(path)+' / '+key)
+        resolved[key]=value
+        return value
+    return {k:resolve(k,()) for k in raw}
+
+
+def valid_origin(value):
+    value=value.strip().rstrip('/')
+    if not re.fullmatch(r'https?://[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?',value):
+        return ''
+    try:
+        parts=urlsplit(value)
+        if parts.port==0 or parts.hostname in ('localhost','127.0.0.1','0.0.0.0','::1'):
+            return ''
+    except ValueError:
+        return ''
+    return value.lower()
+
+
+def validate_dsn(name, src):
+    # Если задан полный DSN, старые версии могут предпочитать его раздельным полям.
+    from urllib.parse import unquote
+    dsn=src.get('DATABASE_DSN')
+    if not dsn:
+        return
+    try:
+        p=urlsplit(dsn)
+        ok=(p.scheme in ('postgres','postgresql','postgresql+asyncpg','postgresql+psycopg2')
+            and not p.query and not p.fragment
+            and p.hostname==src['DATABASE_HOST'].lower()
+            and (p.port or 5432)==int(src['DATABASE_PORT'])
+            and unquote(p.path[1:])==src['DATABASE_NAME']
+            and unquote(p.username or '')==src['DATABASE_USER']
+            and unquote(p.password or '')==src['DATABASE_PASSWORD'])
+    except (ValueError,TypeError):
+        ok=False
+    if not ok:
+        fail('Проверьте соответствие DATABASE_DSN и DATABASE_* в kpp_'+name+'. Значения не показаны.')
+
+
+def require_values(src, keys, service):
+    missing=[k for k in keys if not src.get(k)]
+    if missing:
+        fail('Проверьте '+service+' / '+', '.join(sorted(missing)))
+
+
+def quoted_env(value, key):
+    if any(ord(c)<32 for c in value) or value.endswith('\\') or chr(36)+'{' in value:
+        fail('Проверьте специальные символы в '+key)
+    if re.fullmatch(r'[A-Za-z0-9_./:@+,-]+',value):
+        return value
+    return "'"+value.replace('\\','\\\\').replace("'","\\'")+"'"
+
+
+def merge_settings(sources, origin, recipient):
+    auth=sources['auth']
+    require_values(auth,SIGNING_KEYS,'kpp_auth')
+    for service,src in sources.items():
+        if src.get('ALGORITHM','HS256')!='HS256':
+            fail('Проверьте ALGORITHM в kpp_'+service+'. Нужен совместимый алгоритм HS256.')
+        for key in SIGNING_KEYS:
+            if key=='JWT_SECRET_KEY' or service in ('auth','backend') or key in src:
+                if src.get(key)!=auth[key]:
+                    fail('Ключ '+key+' отличается или отсутствует в kpp_'+service+'. Исходные файлы оставлены без изменений.')
+    values={k:auth[k] for k in SIGNING_KEYS}
+    for service,prefix in DB_SOURCES.items():
+        src=sources[service]
+        require_values(src,['DATABASE_'+key for key in DB_KEYS],'kpp_'+service)
+        validate_dsn(service,src)
+        for key in DB_KEYS:
+            values[prefix+'_DB_'+key]=src['DATABASE_'+key]
+    for service,keys in IMPORTS.items():
+        for key in keys:
+            if sources[service].get(key):
+                values[key]=sources[service][key]
+    require_values(values,IMPORTS['diagnostics'],'kpp_diagnostics')
+    require_values(values,IMPORTS['backend'],'kpp_backend')
+    require_values(values,['REDIS_HOST','REDIS_PORT','SMTP_HOST','SMTP_PORT','SMTP_SENDER'],'kpp_notifications')
+    for group in [('SMTP_LOGIN','SMTP_PASSWORD'),('EDU_DEV_ID','EDU_DEV_KEY')]:
+        if any(values.get(k) for k in group):
+            require_values(values,group,'пара настроек')
+    if values.get('EDU_DEV_ID'):
+        require_values(values,['EDU_GATEWAY'],'kpp_auth')
+    for key in ['SMTP_VALIDATE_CERTS','SMTP_START_TLS']:
+        flag=values.get(key,'true').lower()
+        if flag not in ('true','false','1','0','yes','no','on','off'):
+            fail('Нужен логический параметр '+key)
+        values[key]='true' if flag in ('true','1','yes','on') else 'false'
+    for k,v in values.items():
+        if k.endswith('_PORT') and (not re.fullmatch('[0-9]{1,5}',v) or not 1<=int(v)<=65535):
+            fail('Проверьте '+k)
+        if k.endswith('_HOST') and v.lower() in ('localhost','127.0.0.1','0.0.0.0','::1'):
+            fail(k+' указывает на сам контейнер. Уточните адрес хранилища или SMTP.')
+    origins={valid_origin(src['FRONTEND_GATEWAY']) for src in sources.values() if src.get('FRONTEND_GATEWAY')}
+    if not origin and len(origins)==1:
+        origin=next(iter(origins))
+    if not origin and sys.stdin.isatty():
+        origin=input('Укажите публичный адрес кабинета с https:// без пути: ').strip()
+    origin=valid_origin(origin or '')
+    if not origin:
+        fail('Уточните публичный адрес кабинета через merge --origin https://домен')
+    values['KPP_RPC_PUBLIC_ORIGIN']=origin
+    recipient=recipient or values.get('SUPPORT_RECIPIENT','')
+    if not recipient and sys.stdin.isatty():
+        recipient=input('Адрес почты получателя обращений поддержки (SUPPORT_RECIPIENT): ').strip()
+    if not re.fullmatch(r'[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+',recipient):
+        fail('Укажите действующий адрес поддержки локально при запуске merge или через --support.')
+    values['SUPPORT_RECIPIENT']=recipient
+    # Внешние контейнеры не меняем. Для межсервисных обращений используем адреса нового проекта.
+    values.update(IMAGE_PREFIX=BASE.rstrip('/'),IMAGE_TAG=TAG,
+                  GAR_ORIGIN='http://gar_api_fastapi_1:8000',
+                  MINIO_HOST='kpp_backend_minio_1',MINIO_PORT='9000',
+                  COP_PSY_BIND='127.0.0.1',COP_PSY_PORT='8080',KPP_RPC_RUN_SCHEDULER='0')
+    token=service_token(auth['JWT_SECRET_KEY'],'superuser')
+    for name in ('AUTH_TOKEN','KPP_TOKEN','DIAGNOSTICS_TOKEN','ASSOCIATIONS_TOKEN'):
+        values[name]=token
+    values['NOTIFY_TOKEN']=service_token(auth['JWT_SECRET_KEY'],'psycho_superuser')
+    for key in re.findall(r'^(KPP_RPC_[A-Z_]+_PASSWORD)=',BUNDLE['.env.example'],re.M):
+        values[key]=secrets.token_hex(32)
+    required=set(re.findall(r'\$\{([A-Z0-9_]+):\?\}',BUNDLE['docker-compose.yml']))
+    require_values(values,required,'обязательные переменные')
+    lines=['# Общая конфигурация КП. Только для этого сервера. Не отправлять в чат.']
+    for key in sorted(values):
+        lines.append(key+'='+quoted_env(values[key],key))
+    lines+=['# Проверьте прежний каталог диагностики перед переключением.',
+            '# DIAGNOSTIC_FILES_DIR=']
+    return '\n'.join(lines)+'\n'
+
+
+def merge():
+    parser=argparse.ArgumentParser(prog='kp.py merge')
+    parser.add_argument('--origin')
+    parser.add_argument('--support')
+    args=parser.parse_args(sys.argv[2:])
+    target=APPDIR/'.env'
+    if target.exists() or target.is_symlink():
+        fail('Общий .env уже существует. Перезапись исключена. Для проверки выполните info.')
+    sources={s:read_legacy(s) for s in SOURCES}
+    print('Найдены все восемь файлов. Исходные .env останутся на месте.')
+    text=merge_settings(sources,args.origin,args.support)
+    render_files()
+    # Перед публикацией проверяем конфигурацию без печати и без вызовов приложений.
+    with tempfile.NamedTemporaryFile(dir=str(APPDIR),prefix='.merge-',mode='wb') as f:
+        f.write(text.encode('utf-8'))
+        f.flush()
+        os.fsync(f.fileno())
+        cmd=['docker-compose','-p',PROJECT,'--env-file',f.name,'-f','docker-compose.yml']
+        if not dc(cmd,'config','-q'):
+            fail('docker-compose config -q не прошёл. Итоговый .env не записан.')
+        os.link(f.name,str(target))
+    print('Создан /opt/cop-psy/.env с правами 600. Настройки семи PostgreSQL перенесены раздельно.')
+    print('Проверена только конфигурация. Контейнеры не изменены. Проверьте файлы диагностики, SMTP и вход через EDU до переключения.')
+    report()
+
 
 def render_files():
     APPDIR.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -1560,10 +1798,10 @@ def main():
     if mode=='info':
         report()
         return
-    actions={'prepare':materialize,'init':init_local,'pull':pull,'check':preflight,
+    actions={'merge':merge,'prepare':materialize,'init':init_local,'pull':pull,'check':preflight,
              'http':lambda:http(True),'tls':lambda:http(False),'up':start,
              'stop-old':stop_old,'rollback-old':return_old}
-    if mode not in actions or (mode!='init' and len(sys.argv)!=2):
+    if mode not in actions or (mode not in ('init','merge') and len(sys.argv)!=2):
         fail('Список команд: python3 -I kp.py help')
     if os.geteuid()!=0 or socket.gethostname().split('.')[0]!='cop-psy-app':
         fail('Управление проектом доступно только под root на cop-psy-app.')
