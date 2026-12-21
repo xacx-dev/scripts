@@ -17,6 +17,8 @@
                 без постоянного входа. На время сеанса используется /dev/shm.
   tls           убрать исключение для HTTP
   check         проверить настройки, локальные образы и внешние сети, без доступа к БД
+  rehearse      снять три дампа в /root/cop-psy-transition и проверить восстановление
+                и миграции на изолированной копии. Рабочие приложения остаются включены.
   stop-old      только в окно переключения после резервной копии. Проверит схемы
                 и остановит 9 старых приложений без удаления, отключит их автозапуск.
   up            проверить ревизии PostgreSQL и запустить новый проект без сборки
@@ -1661,6 +1663,225 @@ def merge():
     report()
 
 
+# Одноразовая репетиция именно с ревизий, установленных на cop-psy-app.
+# Доступ к рабочим БД есть только у клиента pg_dump. Копии живут в tmpfs.
+TRIAL = {
+    'backend': ('9e037f93e098', '9c1712000002', 'users',
+                """SELECT to_regclass('public.uq_share_post_single') IS NOT NULL
+                      AND to_regclass('public.manager_approved_program') IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='public.users'::regclass
+                                  AND tgname='kp_directory_audit')
+                      AND NOT EXISTS (SELECT 1 FROM public.addresses a WHERE NOT a.personal AND
+                           a.id IN (SELECT legal_address_id FROM public.users
+                                    UNION SELECT actual_address_id FROM public.users))"""),
+    'chats': ('abd78444e23d', '9c1612a00001', 'messages',
+              """SELECT count(*)=3 FROM information_schema.columns WHERE table_schema='public'
+                 AND table_name='messages' AND column_name IN ('attachment_name','attachment_size','attachment_data')"""),
+    'conciliums': ('31a1edfb0a78', '9c1612c00001', 'concilium',
+                   """SELECT count(*)=3 FROM information_schema.columns WHERE table_schema='public'
+                      AND table_name IN ('document','final_document','file') AND column_name='author_member_id'"""),
+}
+
+
+def trial_docker(*args, **kw):
+    # Не записывать в отчёт строки PostgreSQL, окружение, SQL или stderr приложений.
+    env={'PATH':os.environ['PATH'],'HOME':'/root','DOCKER_HOST':'unix:///var/run/docker.sock'}
+    return sp.run(['docker']+list(args),env=env,stderr=sp.DEVNULL,
+                  stdout=kw.pop('stdout',sp.PIPE),timeout=kw.pop('timeout',180),
+                  check=True,**kw).stdout
+
+
+def dump_settings(service):
+    prefix=DB_SOURCES[service]+'_DB_'
+    values={}
+    for line in (APPDIR/'.env').read_text(encoding='utf-8-sig').splitlines():
+        key,sep,raw=line.partition('=')
+        if sep and key.startswith(prefix) and key[len(prefix):] in DB_KEYS:
+            field=key[len(prefix):]
+            value=parse_line_value(raw,key)
+            if field in values or not value or quoted_env(value,key)!=raw:
+                fail('Нужны однозначные параметры '+key+' из merge.')
+            values[field]=value
+    if (set(values)!=set(DB_KEYS) or not re.fullmatch(r'[A-Za-z0-9._-]+',values['HOST'])
+            or not re.fullmatch(r'[A-Za-z0-9._-]+',values['NAME'])
+            or not re.fullmatch(r'[0-9]{1,5}',values['PORT']) or not 1<=int(values['PORT'])<=65535):
+        fail('Проверьте параметры '+prefix+' в общем .env.')
+    # Передать только клиенту через stdin. Пароля нет в docker inspect и аргументах.
+    return ''.join(values[field]+'\n' for field in DB_KEYS).encode()
+
+
+def save_trial_dump(image, service, directory):
+    # Отдельный клиент в сети data. Нет томов, приложений и подключений к контейнеру ГАР.
+    script=r'''
+set -eu
+IFS= read -r PGHOST
+IFS= read -r PGPORT
+IFS= read -r PGDATABASE
+IFS= read -r PGUSER
+IFS= read -r PGPASSWORD
+export PGHOST PGPORT PGDATABASE PGUSER PGPASSWORD PGCONNECT_TIMEOUT=8
+export PGOPTIONS="-c default_transaction_read_only=on -c lock_timeout=5s"
+rev=$(psql -XwAtq -v ON_ERROR_STOP=1 -c "SELECT version_num FROM public.alembic_version
+    WHERE current_setting('server_version_num')::int/10000=16 AND NOT pg_is_in_recovery()") || exit 43
+[ "$rev" = "$1" ] || exit 42
+exec pg_dump -w -Fc --lock-wait-timeout=5s
+'''
+    dest=directory/(service+'.dump')
+    tmp=dest.with_suffix('.partial')
+    try:
+        with tmp.open('xb') as f:
+            trial_docker('run','--rm','--pull=never','--network',PROJECT+'_data','--log-driver=none',
+                         '--user','postgres','--read-only','--tmpfs','/tmp:size=32m','-i',
+                         '--entrypoint','sh',image,'-c',script,'dump',TRIAL[service][0],
+                         input=dump_settings(service),stdout=f,timeout=300)
+            f.flush()
+            os.fsync(f.fileno())
+        with tmp.open('rb') as f:
+            if f.read(5)!=b'PGDMP':
+                fail('Не подтверждён формат pg_dump для '+service)
+        tmp.rename(dest)
+    finally:
+        if tmp.is_file():
+            tmp.unlink()
+    return dest
+
+
+def trial_digest(path):
+    digest=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def trial_app(image, pg, service, password, check=False):
+    # Только синтетическая конфигурация. В сетевом пространстве копии есть лишь loopback.
+    fake=dict(DATABASE_HOST='127.0.0.1',DATABASE_PORT='5432',DATABASE_NAME=service,
+              DATABASE_USER='kp_copy',DATABASE_PASSWORD=password,ENVIRONMENT='development',
+              JWT_SECRET_KEY=secrets.token_hex(32),REFRESH_SECRET_KEY=secrets.token_hex(32),
+              KPP_GATEWAY='http://127.0.0.1:1',NOTIFY_GATEWAY='http://127.0.0.1:1',
+              NOTIFY_USER_ID='-1',NOTIFY_SUPERUSER='psycho_superuser',KPP_SUPERUSER_ROLE='superuser',
+              SUPERUSER_ID='-1',SUPERUSER='superuser',MINIO_HOST='127.0.0.1',MINIO_PORT='1',
+              MINIO_ROOT_USER='trial',MINIO_ROOT_PASSWORD=secrets.token_hex(24),
+              DIAGNOSTICS_TOKEN='trial',KPP_RUN_SCHEDULER='0',GAR_USE_RPC='false',
+              NO_PROXY='127.0.0.1,localhost',no_proxy='127.0.0.1,localhost')
+    opts=['run','--rm','--pull=never','--log-driver=none','--network','container:'+pg,
+          '--read-only','--tmpfs','/tmp:size=32m','--cap-drop=ALL','--security-opt=no-new-privileges']
+    for key,value in fake.items():
+        opts+=['-e',key+'='+value]
+    if check:
+        trial_docker(*opts,'-i','--entrypoint','python',image,'-I','-B','-',
+                     input=BUNDLE['check-schema.py'].encode())
+    else:
+        trial_docker(*opts,'--entrypoint','alembic',image,'upgrade',TRIAL[service][1])
+
+
+def trial_sql(pg, db, sql, user='kp_copy'):
+    return trial_docker('exec','-i','--user','postgres',pg,'psql','-XwAtq',
+                        '-U',user,'-d',db,'-v','ON_ERROR_STOP=1',input=(sql+';\n').encode()).strip()
+
+
+def trial_restore(pg, service, dump, image, pw):
+    old,new,table,verify=TRIAL[service]
+    print(service,'— восстановление в изолированной копии',flush=True)
+    trial_docker('exec','--user','postgres',pg,'createdb','-U','postgres','-O','kp_copy',service)
+    with dump.open('rb') as f:
+        trial_docker('exec','-i','--user','postgres',pg,'pg_restore','-w','-U','kp_copy','-d',service,
+                     '--exit-on-error','--single-transaction','--no-owner','--no-acl','--no-tablespaces',stdin=f)
+    def query_copy(sql):
+        return trial_sql(pg,service,sql)
+    revision='SELECT version_num FROM public.alembic_version'
+    count='SELECT count(*) FROM public.'+table
+    if query_copy(revision)!=old.encode():
+        fail('Исходная ревизия копии не совпала для '+service)
+    if service=='backend' and query_copy('SELECT EXISTS(SELECT 1 FROM public.share_post '
+                                        'WHERE post_id IS NOT NULL GROUP BY post_id HAVING count(*)>1)')!=b'f':
+        fail('В копии есть повторы share_post.post_id. Обновление рабочей базы не выполнялось.')
+    before=query_copy(count)
+    print(service,'— Alembic на копии',old,'→',new,flush=True)
+    trial_app(image,pg,service,pw)
+    print(service,'— проверка результата',flush=True)
+    trial_app(image,pg,service,pw,check=True)
+    if query_copy(revision)!=new.encode() or query_copy(verify)!=b't' or query_copy(count)!=before:
+        fail('Не прошла контрольная проверка копии '+service)
+    print(service,'— OK, ревизия и структура проверены, число строк '+table+' сохранено.',flush=True)
+
+
+def trial_cluster(image, apps, directory):
+    token=secrets.token_hex(12)
+    name='kp-rehearsal-'+token
+    label='kp.rehearsal='+token
+    pw=secrets.token_hex(24)
+    try:
+        pg=trial_docker('run','--rm','--pull=never','-d','--name',name,'--label',label,
+                        '--network','none','--log-driver=none','--tmpfs','/var/lib/postgresql/data:size=384m',
+                        '-e','POSTGRES_PASSWORD='+secrets.token_hex(32),image).decode().strip()
+        if not re.fullmatch('[a-f0-9]{64}',pg) or trial_docker(
+                'inspect','--type','container','--format','{{.HostConfig.NetworkMode}}',pg).strip()!=b'none':
+            fail('Изоляция временного PostgreSQL не подтверждена.')
+        for _ in range(60):
+            try:
+                trial_docker('exec',pg,'pg_isready','-h','127.0.0.1','-U','postgres','-t','1',timeout=6)
+                break
+            except sp.CalledProcessError:
+                time.sleep(1)
+        else:
+            fail('Временный сервер PostgreSQL не готов.')
+        trial_sql(pg,'postgres',"CREATE ROLE kp_copy LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '"+pw+"'",
+                  user='postgres')
+        for service in TRIAL:
+            trial_restore(pg,service,directory/(service+'.dump'),apps[service],pw)
+    finally:
+        # На сбое или прерывании убираем только свой временный кластер с уникальной меткой.
+        own=trial_docker('ps','-aq','--no-trunc','--filter','label='+label,'--filter','name=^/'+name+'$').decode().split()
+        if own:
+            if len(own)!=1 or not re.fullmatch('[a-f0-9]{64}',own[0]):
+                fail('Проверьте временный контейнер '+name)
+            trial_docker('stop','-t','8',own[0])
+        if trial_docker('ps','-q','--filter','label='+label).strip():
+            fail('Проверьте остановку временного контейнера '+name)
+
+
+def rehearse():
+    preflight()
+    pg=query('docker','image','inspect','--format','{{.Id}}','postgres:16') or ''
+    if not re.fullmatch('sha256:[0-9a-f]{64}',pg):
+        fail('На cop-psy-app нет локального тега postgres:16. Загрузка не выполнялась.')
+    if shutil.disk_usage(str(ROOT)).free < 512*1024**2:
+        fail('Недостаточно места для копий в '+str(ROOT))
+    directory=folder('rehearsal')
+    print('Закрытый каталог репетиции',directory,flush=True)
+    try:
+        apps={s:trial_docker('image','inspect','--format','{{.Id}}',BASE+'kpp-'+s+':'+TAG).decode().strip()
+              for s in TRIAL}
+        if not all(re.fullmatch('sha256:[0-9a-f]{64}',i) for i in apps.values()):
+            fail('Не удалось определить образы для репетиции.')
+        digests={}
+        for service in TRIAL:
+            print(service,'— pg_dump, рабочая база только для чтения',flush=True)
+            path=save_trial_dump(pg,service,directory)
+            digests[path]=trial_digest(path)
+            print(service,'— дамп сохранён, байт',path.stat().st_size,flush=True)
+        store(directory/'SHA256SUMS',''.join(d+'  '+p.name+'\n' for p,d in digests.items()).encode())
+        print('Запуск временного PostgreSQL 16 без внешней сети.',flush=True)
+        trial_cluster(pg,apps,directory)
+        if any(trial_digest(p)!=d for p,d in digests.items()):
+            fail('Контрольная сумма дампа изменилась.')
+    except sp.CalledProcessError as e:
+        if e.returncode==43:
+            fail('Клиент PostgreSQL не смог прочитать ревизию. Проверьте доступ из сети '+PROJECT+'_data.')
+        if e.returncode==42:
+            fail('Исходный сервер или ревизия отличаются от ожидаемых. Рабочие схемы не менялись.')
+        fail('Репетиция прервана на указанном этапе, код '+str(e.returncode)+'. Рабочие схемы не менялись.')
+    except sp.TimeoutExpired:
+        fail('Время ожидания истекло. Проверьте временные контейнеры. Рабочие схемы не менялись.')
+    store(directory/'REHEARSAL_OK',(TAG+'\n').encode())
+    print('Репетиция пройдена. Три дампа восстановлены, миграции проверены на копиях.')
+    print('Временный PostgreSQL остановлен. Рабочие базы и приложения оставлены без изменений.')
+    print('Дампы сняты в разное время при работающей системе. До переключения нужен финальный срез.')
+
+
+
 def render_files():
     APPDIR.mkdir(mode=0o700,parents=True,exist_ok=True)
     if APPDIR.is_symlink() or APPDIR.stat().st_uid or APPDIR.stat().st_mode & 0o022:
@@ -1799,13 +2020,13 @@ def main():
         report()
         return
     actions={'merge':merge,'prepare':materialize,'init':init_local,'pull':pull,'check':preflight,
-             'http':lambda:http(True),'tls':lambda:http(False),'up':start,
+             'http':lambda:http(True),'tls':lambda:http(False),'up':start,'rehearse':rehearse,
              'stop-old':stop_old,'rollback-old':return_old}
     if mode not in actions or (mode not in ('init','merge') and len(sys.argv)!=2):
         fail('Список команд: python3 -I kp.py help')
     if os.geteuid()!=0 or socket.gethostname().split('.')[0]!='cop-psy-app':
         fail('Управление проектом доступно только под root на cop-psy-app.')
-    if mode in ('stop-old','rollback-old','http','tls'):
+    if mode in ('stop-old','rollback-old','http','tls','rehearse'):
         ROOT.mkdir(mode=0o700,exist_ok=True)
         if ROOT.is_symlink() or ROOT.stat().st_uid or ROOT.stat().st_mode & 0o077:
             fail('Проверьте закрытый каталог действий в /root.')
