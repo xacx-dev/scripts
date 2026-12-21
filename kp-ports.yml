@@ -1,0 +1,89 @@
+# КП-10.2. Локальные порты старого прокси на cop-psy-app.
+# Отдельный проект, использует уже загруженный образ и сеть действующего шлюза.
+version: "3.7"
+services:
+  api-ports:
+    image: gitlab.abmcom.ru:5050/thexacx/cop-psy-hmao/nginx:978a6124e44f64fd205bc4bd6769ec8f1f8e9924
+    restart: unless-stopped
+    networks: [ingress]
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8002:8002"
+      - "127.0.0.1:8003:8003"
+      - "127.0.0.1:8004:8004"
+      - "127.0.0.1:8005:8005"
+      - "127.0.0.1:8006:8006"
+      - "127.0.0.1:8007:8007"
+      - "127.0.0.1:8008:8008"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        cat > /etc/nginx/conf.d/default.conf <<'NGINX'
+        resolver 127.0.0.11 valid=10s ipv6=off;
+        map "$$server_port:$$uri" $$kp_prefix {
+            default "";
+            ~^8002:/api/v1/ /chat;
+            ~^8003:/api/v1/ /notifications;
+            ~^8003:/sockets /ntf;
+            ~^8004:/api/v1/ /diagnostics;
+            ~^8005:/api/v1/ /calendar;
+            ~^8006:/api/v1/ /associations;
+            ~^8007:/api/v1/ /conciliums;
+            ~^8008:/api/v1/ /api/auth;
+        }
+        map $$http_upgrade $$kp_upgrade {
+            default upgrade;
+            "" close;
+        }
+        map $$http_x_forwarded_proto $$kp_scheme {
+            default https;
+            http http;
+        }
+        server {
+            listen 8000;
+            listen 8002;
+            listen 8003;
+            listen 8004;
+            listen 8005;
+            listen 8006;
+            listen 8007;
+            listen 8008;
+            server_name _;
+            access_log off;
+            client_max_body_size 64m;
+            proxy_http_version 1.1;
+            proxy_set_header Host $$http_host;
+            proxy_set_header X-Forwarded-Host $$http_host;
+            proxy_set_header X-Forwarded-Proto $$kp_scheme;
+            proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+            proxy_set_header Upgrade $$http_upgrade;
+            proxy_set_header Connection $$kp_upgrade;
+            proxy_connect_timeout 10s;
+            proxy_send_timeout 300s;
+            proxy_read_timeout 300s;
+            location ~ ^/(ntf/)?sockets {
+                proxy_read_timeout 7d;
+                proxy_send_timeout 7d;
+                proxy_buffering off;
+                proxy_pass http://nginx:80$$kp_prefix$$request_uri;
+            }
+            location / {
+                proxy_pass http://nginx:80$$kp_prefix$$request_uri;
+            }
+        }
+        NGINX
+        nginx -t
+        exec nginx -g 'daemon off;'
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:8008/api/v1/health/ && wget -qO /dev/null http://127.0.0.1:8000/api/v1/health/"]
+      interval: 15s
+      timeout: 10s
+      start_period: 15s
+      retries: 5
+
+networks:
+  ingress:
+    external: true
+    name: cop-psy-hmao-prod_ingress
+
